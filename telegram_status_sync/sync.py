@@ -27,6 +27,10 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set
 
 from telegram_status_sync.actions import Controller, ensure_resume_safe, user_role
+from telegram_status_sync.api import CLOUD_API, api_base, attachments_enabled, bot_url
+from telegram_status_sync.attachments import (
+    EpisodeCatalog, EpisodeService, TransferStore, UPLOAD_TIMEOUT_SECONDS,
+)
 from telegram_status_sync.cards import (
     Card, CardError, CardMessenger, CardStore, CardUpdate, Download,
     UnavailableRecipient,
@@ -38,6 +42,7 @@ DEFAULT_DATABASE_PATH = Path("/searcharr/searcharr.db")
 DEFAULT_STATE_PATH = Path("/state/events.sqlite")
 DEFAULT_SYNC_HEARTBEAT_PATH = Path("/tmp/status-sync-heartbeat")
 DEFAULT_WORKER_HEARTBEAT_PATH = Path("/tmp/status-worker-heartbeat")
+DEFAULT_EPISODE_HEARTBEAT_PATH = Path("/tmp/episode-upload-heartbeat")
 DEFAULT_LISTEN_PORT = 8081
 DEFAULT_POLL_SECONDS = 60
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10
@@ -1649,7 +1654,7 @@ class TelegramNotifier:
 
     def send(self, bot_token: str, chat_id: str, message: str) -> None:
         response = self.transport.post_form(
-            url=f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            url=bot_url(bot_token, "sendMessage"),
             operation="Telegram movie-status sendMessage",
             fields={"chat_id": chat_id, "text": message},
         )
@@ -1857,6 +1862,7 @@ def healthcheck(
     proc_cmdline_path: Path = Path("/proc/1/cmdline"),
     clock: Callable[[], float] = time.time,
     opener: Callable[..., object] = urllib.request.urlopen,
+    episode_heartbeat_path: Path = DEFAULT_EPISODE_HEARTBEAT_PATH,
 ) -> bool:
     try:
         cmdline = proc_cmdline_path.read_bytes()
@@ -1874,6 +1880,13 @@ def healthcheck(
             )
         ):
             return False
+        if attachments_enabled():
+            transfers = TransferStore(state_path)
+            if transfers.notifications_stuck() or not (
+                _heartbeat_is_fresh(episode_heartbeat_path, max_age_seconds, now)
+                or transfers.upload_in_progress(now)
+            ):
+                return False
         load_config(settings_path)
         read_authorized_chat_ids(database_path)
         if (
@@ -1887,7 +1900,7 @@ def healthcheck(
             f"http://127.0.0.1:{listen_port}/health", timeout=3
         ) as response:
             return 200 <= response.getcode() < 300
-    except (OSError, SyncError, urllib.error.URLError, TimeoutError):
+    except (OSError, SyncError, CardError, urllib.error.URLError, TimeoutError):
         return False
 
 
@@ -1915,6 +1928,9 @@ def _parser() -> argparse.ArgumentParser:
         "--worker-heartbeat-path",
         type=Path,
         default=DEFAULT_WORKER_HEARTBEAT_PATH,
+    )
+    parser.add_argument(
+        "--episode-heartbeat-path", type=Path, default=DEFAULT_EPISODE_HEARTBEAT_PATH,
     )
     parser.add_argument("--listen-port", type=int, default=DEFAULT_LISTEN_PORT)
     parser.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS)
@@ -1952,6 +1968,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.state_path,
                 listen_port=args.listen_port,
                 max_age_seconds=args.health_max_age_seconds,
+                episode_heartbeat_path=args.episode_heartbeat_path,
             )
             else 1
         )
@@ -1959,6 +1976,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _install_signal_handlers()
     transport = HttpTransport()
     try:
+        base = api_base()
+        if attachments_enabled() and base == CLOUD_API:
+            raise SyncError("episode attachments require a local Telegram Bot API server")
         qbittorrent = QBittorrentClient(
             os.environ.get(
                 "TELEGRAM_STATUS_QBITTORRENT_URLS",
@@ -1966,7 +1986,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ),
             transport,
         )
-    except SyncError as error:
+    except (SyncError, ValueError) as error:
         LOGGER.error("invalid download status configuration: %s", error)
         return 2
     store = EventStore(args.state_path)
@@ -2003,11 +2023,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         qbittorrent.set_running(hashes, running)
 
+    episodes = None
+    if attachments_enabled():
+        def library_get(path: str) -> object:
+            try:
+                client = ArrClient(load_config(args.settings_path), transport, "sonarr")
+                return client._request("GET", path, "Sonarr episode library query")
+            except SyncError as error:
+                raise CardError("The TV library is unavailable. Please try again later.") from error
+
+        def recipients() -> Dict[str, str]:
+            try:
+                return {
+                    recipient_digest(chat_id): chat_id
+                    for chat_id in read_authorized_chat_ids(args.database_path)
+                }
+            except SyncError as error:
+                raise CardError("Bot permissions could not be verified.") from error
+
+        upload_transport = HttpTransport(
+            timeout_seconds=UPLOAD_TIMEOUT_SECONDS, attempts=1,
+        )
+
+        def episode_send(method: str, fields: Dict[str, str], upload: bool) -> object:
+            try:
+                sender = CardMessenger(upload_transport if upload else transport, store.cards)
+                return sender.call(load_config(args.settings_path).bot_token, method, fields)
+            except SyncError as error:
+                LOGGER.error("episode Telegram request failed: %s", error)
+                raise CardError("The Telegram request failed or timed out.") from error
+
+        episodes = EpisodeService(
+            TransferStore(args.state_path), EpisodeCatalog(library_get),
+            recipients, episode_send,
+            lambda: _write_heartbeat(args.episode_heartbeat_path),
+        )
+
     if notifier.messenger is None:
         raise CardError("Request-card messaging was not initialized.")
     controller = Controller(
         store.cards, notifier.messenger, args.database_path,
         recipient_digest, wake_sync.set, targets, control,
+        episodes,
     )
     server = StatusServer(
         ("0.0.0.0", args.listen_port),
@@ -2029,6 +2086,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
         daemon=True,
     ).start()
+    if episodes is not None:
+        threading.Thread(target=episodes.run, daemon=True).start()
 
     while True:
         try:

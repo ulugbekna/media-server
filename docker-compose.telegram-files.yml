@@ -1,0 +1,58 @@
+# Optional full-episode Telegram attachments. See README before migrating.
+# The API credentials file is private and must never be committed.
+services:
+  telegram-bot-api:
+    # tag: aiogram/telegram-bot-api:10.4
+    image: aiogram/telegram-bot-api@sha256:67fc1c033fab0ed8266cb76bbeadbafe1924c25b6515f7ca4e6d398ece8e9372
+    container_name: telegram-bot-api
+    entrypoint: ["/usr/local/bin/telegram-bot-api"]
+    command: ["--local", "--http-port=8081", "--dir=/var/lib/telegram-bot-api", "--temp-dir=/tmp"]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file:
+      - ${TELEGRAM_API_CREDENTIALS_FILE:-${CONFIG_ROOT}/telegram-api.env}
+    environment:
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ${CONFIG_ROOT}/telegram-bot-api:/var/lib/telegram-bot-api
+      - ${DATA_ROOT}:/data:ro
+    expose:
+      - "8081"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,nosuid,nodev,noexec
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # There is no anonymous health endpoint. A real HTTP 404 proves readiness
+      # without putting the bot token into a healthcheck command or its logs.
+      test: ["CMD-SHELL", "wget -T 3 -S -O /dev/null http://127.0.0.1:8081/ 2>&1 | grep -q 'HTTP/1.1 404'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  searcharr:
+    environment:
+      - TELEGRAM_BOT_API_URL=http://telegram-bot-api:8081
+      - TELEGRAM_EPISODE_ATTACHMENTS=true
+    depends_on:
+      telegram-bot-api:
+        condition: service_healthy
+
+  telegram-status-sync:
+    environment:
+      - TELEGRAM_BOT_API_URL=http://telegram-bot-api:8081
+      - TELEGRAM_EPISODE_ATTACHMENTS=true
+    depends_on:
+      telegram-bot-api:
+        condition: service_healthy
+
+  disk-guard:
+    environment:
+      - TELEGRAM_BOT_API_URL=http://telegram-bot-api:8081
+    depends_on:
+      telegram-bot-api:
+        condition: service_healthy

@@ -13,6 +13,7 @@ import urllib.request
 from typing import Dict, TypedDict
 
 from telegram_status_sync.actions import signature
+from telegram_status_sync.api import CLOUD_API, api_base, attachments_enabled
 
 
 LOGGER = logging.getLogger("searcharr-ui")
@@ -23,6 +24,7 @@ class ActionResult(TypedDict, total=False):
     notice: str
     text: str
     reply_markup: Dict[str, object]
+    new_message: bool
 
 
 def request_help_text(is_admin: bool, start_command: str) -> str:
@@ -44,6 +46,14 @@ def request_help_text(is_admin: bool, start_command: str) -> str:
         "",
         "<b>Pause and resume</b>",
     ]
+    if attachments_enabled():
+        lines[2:2] = [
+            "/episodes - Choose completed episodes and receive the original video attachments.",
+            "You can also tap Download episode on a TV request card. "
+            "All authorized users can download; files are not compressed or split. "
+            "The maximum is 2000 MB per file. Uploads run one at a time and may take "
+            "several minutes. This does not start a new torrent download.",
+        ]
     if is_admin:
         lines += [
             "As a Searcharr administrator, you can pause or resume eligible downloads "
@@ -107,7 +117,10 @@ def request_action(token: str, payload: Dict[str, object]) -> ActionResult:
     if isinstance(result.get("error"), str):
         return {"error": result["error"]}
     if isinstance(result.get("text"), str) and isinstance(result.get("reply_markup"), dict):
-        return {"text": result["text"], "reply_markup": result["reply_markup"]}
+        return {
+            "text": result["text"], "reply_markup": result["reply_markup"],
+            "new_message": result.get("new_message") is True,
+        }
     if isinstance(result.get("notice"), str):
         return {"notice": result["notice"]}
     LOGGER.error("request-control service returned an incomplete response")
@@ -130,12 +143,18 @@ def main():
 
     configure_logging(False, True)
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    if any("requests" in getattr(settings, name, []) for name in (
+    try:
+        base = api_base()
+    except ValueError as error:
+        LOGGER.error("%s", error)
+        return 2
+    reserved = {"requests", "episodes"} if attachments_enabled() else {"requests"}
+    if any(reserved.intersection(getattr(settings, name, [])) for name in (
         "searcharr_help_command_aliases", "searcharr_start_command_aliases",
         "searcharr_users_command_aliases", "sonarr_series_command_aliases",
         "radarr_movie_command_aliases",
     )):
-        LOGGER.error("/requests is reserved for the request overview; change the conflicting alias")
+        LOGGER.error("a Searcharr alias conflicts with a reserved request command")
         return 2
     expected_sonarr = settings.sonarr_enabled
     expected_radarr = settings.radarr_enabled
@@ -157,18 +176,19 @@ def main():
         if result.get("error"):
             await query.answer(result["error"], show_alert=True)
         elif "text" in result:
-            await query.edit_message_text(
-                result["text"], parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup.de_json(result["reply_markup"], context.bot),
-            )
+            markup = InlineKeyboardMarkup.de_json(result["reply_markup"], context.bot)
+            if result.get("new_message"):
+                await query.message.reply_text(result["text"], parse_mode="HTML", reply_markup=markup)
+            else:
+                await query.edit_message_text(result["text"], parse_mode="HTML", reply_markup=markup)
             await query.answer()
         else:
             await query.answer(result.get("notice", ""))
 
-    async def requests_command(update, context):
+    async def list_command(update, context, data):
         result = await asyncio.to_thread(request_action, settings.tgram_token, {
             "chat_id": update.effective_chat.id, "user_id": update.effective_user.id,
-            "message_id": 0, "data": "rq:list:0",
+            "message_id": 0, "data": data,
         })
         if result.get("error"):
             await update.effective_message.reply_text(result["error"])
@@ -184,6 +204,8 @@ def main():
             commands.append(BotCommand(settings.radarr_movie_command_aliases[0], "Find a movie"))
         if bot.sonarr:
             commands.append(BotCommand(settings.sonarr_series_command_aliases[0], "Find a TV series"))
+            if attachments_enabled():
+                commands.append(BotCommand("episodes", "Download completed episodes"))
         commands.append(BotCommand(settings.searcharr_help_command_aliases[0], "How to use this bot"))
         try:
             await application.bot.set_my_commands(commands)
@@ -197,10 +219,17 @@ def main():
         elif update and update.effective_message:
             await update.effective_message.reply_text("Something went wrong. Please try again.")
 
-    application = (
-        ApplicationBuilder().token(settings.tgram_token).job_queue(None).post_init(menu).build()
-    )
-    application.add_handler(CommandHandler("requests", requests_command))
+    builder = ApplicationBuilder().token(settings.tgram_token).job_queue(None).post_init(menu)
+    if base != CLOUD_API:
+        builder.base_url(base + "/bot").base_file_url(base + "/file/bot").local_mode(True)
+    application = builder.build()
+    application.add_handler(CommandHandler(
+        "requests", lambda update, context: list_command(update, context, "rq:list:0"),
+    ))
+    if attachments_enabled():
+        application.add_handler(CommandHandler(
+            "episodes", lambda update, context: list_command(update, context, "rq:library:0"),
+        ))
     application.add_handler(CallbackQueryHandler(ui_callback, pattern=r"^rq:"))
     for command in settings.searcharr_help_command_aliases:
         application.add_handler(CommandHandler(

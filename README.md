@@ -1681,6 +1681,64 @@ alert behavior, and role-specific administrator sign-in or download safeguards.
 Authenticate with the existing admin password to enable download controls;
 being an enrolled regular user does not grant administrator privileges.
 
+#### Episode video attachments (optional)
+
+Enable `docker-compose.telegram-files.yml` in addition to the Telegram override
+to receive completed episodes as real Telegram document attachments.
+All authorized users can use **/episodes**, choose a series and then a completed
+episode, or tap **Download episode** on a TV request card. This sends the existing
+Sonarr-imported video, rather than starting a torrent download. The picker can
+also find existing library episodes which predate request cards.
+
+Files retain their original quality and filename. They are not transcoded,
+compressed, split, or exposed through a public download URL. Each file must be
+at most **2000 MB (2,000,000,000 bytes)**. Multi-episode files are sent once with
+all their episode numbers. Uploads run one at a time in a separate worker, so
+large attachments do not block commands, progress cards, or the disk guard.
+Repeated clicks while a transfer is queued/uploading do not create duplicates.
+Later requests reuse Telegram's cached file ID when the source has not changed.
+Authorization and the complete library file are rechecked before sending.
+
+**Why another service?** Telegram's hosted Bot API only accepts 50 MB uploads.
+The [local Bot API server](https://core.telegram.org/bots/api#using-a-local-bot-api-server)
+supports full-sized episode uploads and reads the shared media mount read-only.
+The pinned `telegram-bot-api` service is internal-only; do not publish its port
+or proxy it to the internet. It can access media files, and its session folder
+and application credentials are sensitive.
+
+To enable it:
+
+1. Obtain your own `api_id` and `api_hash` from
+   [Telegram API development tools](https://my.telegram.org/apps). These are
+   not the BotFather token.
+2. Save them as `TELEGRAM_API_ID=...` and `TELEGRAM_API_HASH=...` in
+   `config/telegram-api.env`, which is git-ignored. Restrict access to your
+   account. Override `TELEGRAM_API_CREDENTIALS_FILE` for a different location.
+3. Create `config/telegram-bot-api` (or the matching custom `CONFIG_ROOT`
+   location) writable by `PUID:PGID`.
+4. Include `-f docker-compose.telegram-files.yml` in your existing Compose
+   chain. Start only `telegram-bot-api` first and verify it becomes healthy.
+5. Before any authenticated call to the local API, stop `searcharr`,
+   `telegram-status-sync`, and `disk-guard`, then call Telegram's hosted
+   [logOut](https://core.telegram.org/bots/api#logout) method once using your
+   bot token privately. Do not put that token into shell history or logs.
+6. Recreate those three services with the new override included. They now all
+   use the local API. Verify their health and **/episodes**, **/requests**,
+   **/movie**, **/series**, and **/help**. Keep the override in future Compose
+   operations; the setup scripts do not migrate bot sessions automatically.
+
+Migration briefly interrupts the bot. Telegram prohibits returning to the
+hosted API for **10 minutes after logOut**. Never run two Telegram update pollers
+or alternate hosted/local endpoints for the same bot. If another integration
+uses the same bot token (for example Diun), reconfigure it for the local API or
+give it a separate bot token before migration.
+
+Queued transfers survive restarts. An upload interrupted by a restart or an
+ambiguous timeout is **not automatically replayed**, because Telegram may have
+already accepted it. The bot reports that uncertainty; check the chat before
+requesting the episode again. A deleted, replaced, oversized, or unimported file
+gets an explicit error instead of a partial video.
+
 Each media manager sends one internal webhook; `telegram-status-sync` refreshes and
 persists the authorized-user list, then durably queues one delivery per
 cached recipient before acknowledging the webhook. Successful deliveries are removed;

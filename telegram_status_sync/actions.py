@@ -11,8 +11,9 @@ import time
 import urllib.parse
 from pathlib import Path
 from contextlib import closing
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 
+from telegram_status_sync.attachments import EpisodeService
 from telegram_status_sync.cards import (
     Card, CardError, CardMessenger, CardStore, escaped, object_value, string_list,
 )
@@ -60,6 +61,7 @@ class Controller:
         digest: Callable[[str], str], refresh: Callable[[], None],
         targets: Callable[[Card, bool], List[str]],
         control: Callable[[List[str], bool], None],
+        episodes: Optional[EpisodeService] = None,
     ) -> None:
         self.store = store
         self.messenger = messenger
@@ -68,6 +70,7 @@ class Controller:
         self.refresh = refresh
         self.targets = targets
         self.control = control
+        self.episodes = episodes
 
     def handle(self, token: str, body: bytes, signed: str) -> Dict[str, object]:
         if not hmac.compare_digest(signature(token, body), signed):
@@ -103,6 +106,20 @@ class Controller:
             if not parts[2].isdigit():
                 raise CardError("Invalid requests page.")
             return self.overview(int(parts[2]))
+        if parts[1] in {"library", "episodes", "download"}:
+            if self.episodes is None:
+                raise CardError("Episode attachments are not enabled on this server.")
+            if not all(item.isdigit() for item in parts[2:]):
+                raise CardError("Invalid episode selection.")
+            if parts[1] == "library" and len(parts) == 3:
+                return self.episodes.library(int(parts[2]))
+            if parts[1] == "episodes" and len(parts) == 4:
+                return self.episodes.episodes(int(parts[2]), int(parts[3]))
+            if parts[1] == "download" and len(parts) == 4:
+                return self.episodes.queue(
+                    self.digest(str(chat_id)), int(parts[2]), int(parts[3]),
+                )
+            raise CardError("Invalid episode selection.")
 
         with self.store.lock:
             view = self.store.by_token(parts[1], self.digest(str(chat_id)))
@@ -111,7 +128,14 @@ class Controller:
             card = self.store.get(view.key)
             action = parts[2]
             notice = ""
-            if action in {"details", "summary"}:
+            if action == "episodes":
+                if self.episodes is None or card.update.app != "sonarr":
+                    raise CardError("Episode attachments are not enabled for this request.")
+                series_id = card.update.key.split(":")[-1]
+                if not series_id.isdigit():
+                    raise CardError("This request has no series identifier.")
+                return {**self.episodes.episodes(int(series_id)), "new_message": True}
+            elif action in {"details", "summary"}:
                 view.details = action == "details"
             elif action in {"mute", "unmute"}:
                 view.muted = action == "mute"

@@ -14,6 +14,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Protocol, Tuple
 
+from telegram_status_sync.api import attachments_enabled, bot_url
 
 STALL_ALERT_SECONDS = 120
 
@@ -460,6 +461,8 @@ def keyboard(card: Card, view: View, admin: bool) -> Dict[str, object]:
             controls.append(button("Resume downloads", "resume"))
         if controls:
             rows.append(controls)
+    if card.update.app == "sonarr" and attachments_enabled():
+        rows.append([button("Download episode", "episodes")])
     if card.update.link:
         rows.append([{"text": "Movie / series information", "url": card.update.link}])
     return {"inline_keyboard": rows}
@@ -476,7 +479,7 @@ class CardMessenger:
 
     def call(self, token: str, method: str, fields: Dict[str, str]) -> object:
         result = self.transport.post_form(
-            url=f"https://api.telegram.org/bot{token}/{method}",
+            url=bot_url(token, method),
             operation=f"Telegram request-card {method}", fields=fields,
         )
         response = object_value(result)

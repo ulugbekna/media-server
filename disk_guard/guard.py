@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from telegram_status_sync.api import bot_url
 
 GIB = 1024**3
 LOW_SPACE_BYTES = 5 * GIB
@@ -447,7 +448,7 @@ class TelegramNotifier:
                 continue
             body = self.transport.request(
                 method="POST",
-                url=f"https://api.telegram.org/bot{token}/sendMessage",
+                url=bot_url(token, "sendMessage"),
                 operation="Telegram sendMessage",
                 form={"chat_id": chat_id, "text": message},
             )
