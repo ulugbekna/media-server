@@ -48,8 +48,7 @@ services:
         condition: service_healthy
 
   telegram-status-sync:
-    # Keeps Radarr's Telegram notifications aligned with Searcharr's
-    # authorized users, including additions and revocations.
+    # Sends movie, TV, and torrent-state updates to authorized Searcharr users.
     image: toddrob/searcharr@sha256:a00fd7e02ea6ef0d7c6181fcf7f33929db0d9bda9283f871937d72c0113b1f48
     container_name: telegram-status-sync
     entrypoint: ["python3", "/opt/telegram-status-sync/sync.py"]
@@ -58,6 +57,7 @@ services:
     environment:
       - TZ=${TZ:-UTC}
       - PYTHONDONTWRITEBYTECODE=1
+      - TELEGRAM_STATUS_QBITTORRENT_URLS=${TELEGRAM_STATUS_QBITTORRENT_URLS:-http://gluetun:8080,http://qbittorrent:8080}
     volumes:
       - ${CONFIG_ROOT}/searcharr/data:/searcharr:ro
       - ${CONFIG_ROOT}/telegram-status-sync:/state

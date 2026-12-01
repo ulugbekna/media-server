@@ -1,7 +1,18 @@
+import json
+import os
+import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 from telegram_status_sync.sync import (
     Delivery,
@@ -9,7 +20,9 @@ from telegram_status_sync.sync import (
     EventStore,
     MANAGED_NOTIFICATION_NAME,
     PermanentDeliveryError,
-    RadarrClient,
+    ArrClient,
+    QBittorrentClient,
+    SONARR_EVENT_SETTINGS,
     SyncConfig,
     SyncError,
     TelegramNotifier,
@@ -18,17 +31,22 @@ from telegram_status_sync.sync import (
     event_dedupe_key,
     format_event,
     load_config,
+    notify_download_states,
     read_authorized_chat_ids,
     recipient_digest,
-    recover_radarr_state,
+    recover_arr_state,
     synchronize_webhook,
     webhook_matches,
 )
 
 
-def webhook_schema():
+def webhook_schema(app="radarr"):
     return {
-        **{key: False for key in EVENT_SETTINGS},
+        **{
+            key: False for key in (
+                EVENT_SETTINGS if app == "radarr" else SONARR_EVENT_SETTINGS
+            )
+        },
         "name": "",
         "implementationName": "Webhook",
         "implementation": "Webhook",
@@ -45,6 +63,8 @@ def webhook_schema():
 
 
 class FakeRadarrClient:
+    app = "radarr"
+
     def __init__(self, notifications=None):
         self.existing = notifications or []
         self.created = []
@@ -169,7 +189,7 @@ class TelegramStatusSyncTests(unittest.TestCase):
     def test_formats_grab_import_and_manual_action(self):
         movie = {"title": "WALL-E", "year": 2008, "tmdbId": 10681}
         self.assertIn(
-            "Download started: WALL-E (2008)",
+            "Torrent found: WALL-E (2008)",
             format_event(
                 {
                     "eventType": "Grab",
@@ -223,6 +243,16 @@ class TelegramStatusSyncTests(unittest.TestCase):
             event_dedupe_key(webhook_payload),
             event_dedupe_key(queue_payload),
         )
+
+    def test_added_requests_do_not_claim_a_torrent_was_found(self):
+        for payload in [
+            {"eventType": "MovieAdded", "movie": {"id": 1, "title": "WALL-E"}},
+            {"eventType": "SeriesAdd", "series": {"id": 1, "title": "Severance"}},
+        ]:
+            with self.subTest(event=payload["eventType"]):
+                message = format_event(payload)
+                self.assertIn("Waiting for a release", message)
+                self.assertNotIn("Torrent found", message)
 
     def test_event_is_durable_until_each_recipient_succeeds(self):
         state_path = self._temporary_path("events.sqlite")
@@ -321,6 +351,8 @@ class TelegramStatusSyncTests(unittest.TestCase):
 
     def test_history_recovery_is_baselined_then_deduplicated(self):
         class HistoryClient:
+            app = "radarr"
+
             def __init__(self):
                 self.records = [
                     {
@@ -354,7 +386,7 @@ class TelegramStatusSyncTests(unittest.TestCase):
         recipients = [recipient_digest("10")]
 
         self.assertEqual(
-            recover_radarr_state(client, store, recipients),
+            recover_arr_state(client, store, recipients, client.queue()),
             0,
         )
         client.records.append(
@@ -373,18 +405,18 @@ class TelegramStatusSyncTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            recover_radarr_state(client, store, recipients),
+            recover_arr_state(client, store, recipients, client.queue()),
             1,
         )
         self.assertEqual(
-            recover_radarr_state(client, store, recipients),
+            recover_arr_state(client, store, recipients, client.queue()),
             0,
         )
         self.assertEqual(store.pending_count(), 1)
 
     def test_history_paginates_until_persisted_cursor(self):
         transport = PagedTransport()
-        client = RadarrClient(
+        client = ArrClient(
             SyncConfig("token", "http://radarr:7878", "key"),
             transport,
         )
@@ -395,6 +427,428 @@ class TelegramStatusSyncTests(unittest.TestCase):
         self.assertEqual(records[0]["id"], 500)
         self.assertEqual(records[-1]["id"], 101)
         self.assertEqual(len(transport.urls), 2)
+
+    def test_sonarr_configuration_and_webhook_are_independent(self):
+        path = self._settings_file()
+        with path.open("a", encoding="utf-8") as settings:
+            settings.write(
+                '\nsonarr_enabled = True\nsonarr_url = "http://sonarr:8989"\n'
+                'sonarr_api_key = "sonarr-secret"\n'
+            )
+        config = load_config(path)
+        transport = Mock()
+        transport.request_json.return_value = {"records": []}
+        client = ArrClient(config, transport, "sonarr")
+        client.queue()
+        self.assertIn(
+            "http://sonarr:8989/api/v3/queue?",
+            transport.request_json.call_args.kwargs["url"],
+        )
+        self.assertIn(
+            "includeEpisode=true",
+            transport.request_json.call_args.kwargs["url"],
+        )
+        payload = build_webhook_payload(webhook_schema("sonarr"), "sonarr")
+        self.assertTrue(payload["onSeriesAdd"])
+        self.assertTrue(payload["onDownload"])
+        self.assertFalse(payload["onImportComplete"])
+        self.assertNotIn("onMovieAdded", payload)
+        self.assertTrue(webhook_matches(payload, payload))
+        client = FakeRadarrClient([{"id": 9, **payload}])
+        client.app = "sonarr"
+        client.webhook_schema = lambda: webhook_schema("sonarr")
+        self.assertEqual(synchronize_webhook(client).created, 0)
+        self.assertEqual(client.updated, [])
+
+    def test_sonarr_imports_in_one_season_pack_are_not_deduplicated_away(self):
+        from telegram_status_sync.sync import _history_payload
+
+        payload = {
+            "eventType": "Download", "downloadId": "ABC",
+            "series": {"id": 1, "title": "Severance", "year": 2022},
+            "episodes": [{"id": 2, "seasonNumber": 1, "episodeNumber": 2}],
+            "episodeFile": {"id": 10, "quality": "HDTV-1080p"},
+        }
+        second = {**payload, "episodeFile": {"id": 11}}
+        self.assertNotEqual(
+            event_dedupe_key(payload, "sonarr"),
+            event_dedupe_key(second, "sonarr"),
+        )
+        self.assertIn("Severance (2022) - S01E02", format_event(payload))
+        recovered = _history_payload({
+            "eventType": "downloadFolderImported", "downloadId": "ABC",
+            "series": payload["series"], "episode": payload["episodes"][0],
+            "data": {"fileId": "10"},
+        })
+        self.assertEqual(
+            event_dedupe_key(payload, "sonarr"),
+            event_dedupe_key(recovered, "sonarr"),
+        )
+        self.assertNotEqual(
+            event_dedupe_key({"eventType": "Grab", "downloadId": "ABC"}),
+            event_dedupe_key({"eventType": "Grab", "downloadId": "ABC"}, "sonarr"),
+        )
+
+    def test_download_transitions_survive_restarts_and_notify_again_on_resume(self):
+        path = self._temporary_path("events.sqlite")
+        store = EventStore(path)
+        torrent_hash = "A" * 40
+        record = {
+            "downloadId": torrent_hash.lower(),
+            "movie": {"title": "WALL-E", "year": 2008},
+        }
+        torrents = {torrent_hash: {"state": "downloading", "progress": 0.25}}
+        recipients = [recipient_digest("10")]
+        self.assertEqual(
+            notify_download_states("radarr", [record], torrents, store, recipients), 1
+        )
+        torrents[torrent_hash]["progress"] = 0.4
+        self.assertEqual(
+            notify_download_states(
+                "radarr", [record], torrents, EventStore(path), recipients,
+            ), 0,
+        )
+        torrents[torrent_hash]["state"] = "stoppedDL"
+        self.assertEqual(
+            notify_download_states("radarr", [record], torrents, store, recipients), 1
+        )
+        torrents[torrent_hash]["state"] = "downloading"
+        self.assertEqual(
+            notify_download_states("radarr", [record], torrents, store, recipients), 1
+        )
+        notifier = FakeNotifier()
+        deliver_due(store, SyncConfig("token", "http://radarr", "key"), ["10"], notifier)
+        self.assertEqual(len(notifier.messages), 3)
+        self.assertIn("Downloading: WALL-E (2008)", notifier.messages[0][1])
+        self.assertIn("Progress: 25.0%", notifier.messages[0][1])
+        self.assertIn("Download stopped:", notifier.messages[1][1])
+        self.assertIn("Downloading:", notifier.messages[2][1])
+
+    def test_torrent_states_do_not_confuse_download_completion_with_import(self):
+        torrent_hash = "B" * 40
+        record = {"downloadId": torrent_hash, "movie": {"title": "Example"}}
+        for state, progress, headline in [
+            ("queuedDL", 0, "Download queued:"),
+            ("metaDL", 0, "Fetching metadata:"),
+            ("stalledDL", 0.5, "Download stalled (waiting for peers):"),
+            ("pausedDL", 0.5, "Download stopped:"),
+            ("error", 1, "Download errored:"),
+            ("missingFiles", 1, "Download errored (missing files):"),
+            ("uploading", 1, "Downloaded; waiting for import:"),
+            ("stoppedUP", 1, "Downloaded; waiting for import:"),
+            ("checkingDL", 0.3, "Checking files:"),
+            ("forcedDL", 0.2, "Downloading:"),
+        ]:
+            with self.subTest(state=state):
+                store = EventStore(self._temporary_path("events.sqlite"))
+                notify_download_states(
+                    "radarr", [record],
+                    {torrent_hash: {"state": state, "progress": progress}},
+                    store, [recipient_digest("10")],
+                )
+                notifier = FakeNotifier()
+                deliver_due(
+                    store, SyncConfig("token", "http://radarr", "key"), ["10"], notifier,
+                )
+                self.assertIn(headline, notifier.messages[0][1])
+                self.assertNotIn("Ready to watch", notifier.messages[0][1])
+
+    def test_tv_queue_groups_season_pack_and_tracks_missing_torrent(self):
+        torrent_hash = "C" * 40
+        records = [
+            {
+                "downloadId": torrent_hash,
+                "series": {"title": "Severance", "year": 2022},
+                "episode": {"seasonNumber": 1, "episodeNumber": episode},
+            }
+            for episode in [1, 2]
+        ]
+        store = EventStore(self._temporary_path("events.sqlite"))
+        recipients = [recipient_digest("10")]
+        self.assertEqual(
+            notify_download_states("sonarr", records, {}, store, recipients), 1
+        )
+        self.assertEqual(
+            notify_download_states(
+                "sonarr", records,
+                {torrent_hash: {"state": "downloading", "progress": 0.1}},
+                store, recipients,
+            ), 1,
+        )
+        notifier = FakeNotifier()
+        deliver_due(store, SyncConfig("token", "http://radarr", "key"), ["10"], notifier)
+        self.assertIn("Download unavailable:", notifier.messages[0][1])
+        self.assertIn("S01E01, S01E02", notifier.messages[1][1])
+        self.assertEqual(
+            notify_download_states(
+                "sonarr",
+                [{**record, "trackedDownloadState": "imported"} for record in records],
+                {}, store, recipients,
+            ), 0,
+        )
+
+    def test_qbittorrent_fallback_remembers_endpoint_and_rejects_bad_data(self):
+        transport = Mock()
+        transport.request_json.side_effect = [
+            SyncError("offline"),
+            [{"hash": "a" * 40, "state": "stoppedDL", "progress": 0.1}],
+            [],
+        ]
+        client = QBittorrentClient("http://gluetun:8080,http://qbittorrent:8080", transport)
+        self.assertIn("A" * 40, client.torrents())
+        self.assertEqual(client.torrents(), {})
+        self.assertEqual(
+            transport.request_json.call_args.kwargs["url"],
+            "http://qbittorrent:8080/api/v2/torrents/info",
+        )
+        transport.request_json.side_effect = None
+        transport.request_json.return_value = {"not": "torrents"}
+        with self.assertRaises(SyncError):
+            client.torrents()
+
+    def test_invalid_torrent_states_are_rejected(self):
+        from telegram_status_sync.sync import _torrent_state
+
+        for torrent in [
+            {"state": "downloading", "progress": float("nan")},
+            {"state": "downloading", "progress": 2},
+            {"state": "new-unsupported-state", "progress": 0},
+            {"state": "downloading"},
+        ]:
+            with self.subTest(torrent=torrent), self.assertRaises(SyncError):
+                _torrent_state(torrent)
+
+    def test_running_service_delivers_movie_tv_transitions_and_survives_restart(self):
+        messages = []
+        notifications = {"radarr": [], "sonarr": []}
+        queues = {"radarr": [], "sonarr": []}
+        histories = {"radarr": [], "sonarr": []}
+        qbit_outage = threading.Event()
+        qbit_failed = threading.Event()
+        movie_hash, tv_hash = "A" * 40, "B" * 40
+        torrents = [
+            {"hash": value, "state": "downloading", "progress": 0.25}
+            for value in (movie_hash, tv_hash)
+        ]
+
+        class ApiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = urllib.parse.urlsplit(self.path).path
+                app = path.split("/")[1]
+                if path == "/api/v2/torrents/info":
+                    if qbit_outage.is_set():
+                        self.send_error(503)
+                        qbit_failed.set()
+                    else:
+                        self.respond(torrents)
+                elif path.endswith("/notification/schema"):
+                    self.respond([webhook_schema(app)])
+                elif path.endswith("/notification"):
+                    self.respond(notifications[app])
+                elif path.endswith("/queue"):
+                    self.respond({"records": queues[app]})
+                elif path.endswith("/history"):
+                    self.respond({"records": histories[app]})
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.endswith("/sendMessage"):
+                    messages.append(urllib.parse.parse_qs(body.decode())["text"][0])
+                    self.respond({"ok": True})
+                else:
+                    app = self.path.split("/")[1]
+                    payload = json.loads(body)
+                    payload["id"] = 1
+                    notifications[app].append(payload)
+                    self.respond(payload)
+
+        api = ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler)
+        thread = threading.Thread(target=api.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(api.server_close)
+        self.addCleanup(api.shutdown)
+        api_url = f"http://127.0.0.1:{api.server_port}"
+        root = self._temporary_path("service")
+        root.mkdir()
+        settings = root / "settings.py"
+        settings.write_text(
+            'tgram_token = "test-token"\n'
+            + "\n".join(
+                f'{app}_enabled = True\n{app}_url = "{api_url}/{app}"\n'
+                f'{app}_api_key = "test-key"\n'
+                for app in ("radarr", "sonarr")
+            ),
+            encoding="utf-8",
+        )
+        database = self._database_file([10])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        service_url = f"http://127.0.0.1:{port}"
+        bootstrap = """
+import sys
+import urllib.request
+from telegram_status_sync import sync
+original_transport = sync.HttpTransport
+def local_opener(request, **kwargs):
+    if request.full_url.startswith("https://api.telegram.org/"):
+        request = urllib.request.Request(
+            sys.argv[1] + "/bottest/sendMessage",
+            data=request.data, headers=dict(request.header_items()),
+            method=request.method,
+        )
+    return urllib.request.urlopen(request, **kwargs)
+class LocalTransport(original_transport):
+    def __init__(self):
+        super().__init__(opener=local_opener, attempts=1, timeout_seconds=2)
+sync.HttpTransport = LocalTransport
+raise SystemExit(sync.main(sys.argv[2:]))
+"""
+        command = [
+            sys.executable, "-c", bootstrap, api_url,
+            "--settings-path", str(settings), "--database-path", str(database),
+            "--state-path", str(root / "events.sqlite"),
+            "--sync-heartbeat-path", str(root / "sync-heartbeat"),
+            "--worker-heartbeat-path", str(root / "worker-heartbeat"),
+            "--listen-port", str(port), "--poll-seconds", "1",
+        ]
+        processes = []
+
+        def stop(process):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+        def cleanup():
+            for process in processes:
+                stop(process)
+                process.stdout.close()
+
+        self.addCleanup(cleanup)
+
+        def start():
+            process = subprocess.Popen(
+                command,
+                cwd=Path(__file__).resolve().parents[1],
+                env={
+                    **os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                    "TELEGRAM_STATUS_QBITTORRENT_URLS": api_url,
+                },
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            processes.append(process)
+            return process
+
+        process = start()
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    self.fail(process.stdout.read().decode())
+                if predicate():
+                    return
+                time.sleep(0.05)
+            self.fail(f"Timed out waiting for status service; messages: {messages}")
+
+        wait_for(lambda: (root / "sync-heartbeat").exists())
+        with urllib.request.urlopen(service_url + "/health", timeout=2) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(len(notifications["sonarr"]), 1)
+        self.assertEqual(
+            next(
+                field["value"] for field in notifications["sonarr"][0]["fields"]
+                if field["name"] == "url"
+            ),
+            "http://telegram-status-sync:8081/sonarr",
+        )
+        movie = {"title": "WALL-E", "year": 2008}
+        series = {"title": "Severance", "year": 2022}
+
+        def webhook(app, payload):
+            request = urllib.request.Request(
+                service_url + "/" + app, data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=2) as response:
+                self.assertEqual(response.status, 200)
+
+        for app, media, download_id in [
+            ("radarr", {"movie": movie}, movie_hash),
+            ("sonarr", {"series": series}, tv_hash),
+        ]:
+            webhook(app, {"eventType": "Grab", "downloadId": download_id, **media})
+        wait_for(lambda: len(messages) == 2)
+        self.assertTrue(all(message.startswith("Torrent found:") for message in messages))
+        queues["radarr"] = [{"movie": movie, "downloadId": movie_hash}]
+        queues["sonarr"] = [
+            {
+                "series": series, "downloadId": tv_hash,
+                "episode": {"seasonNumber": 1, "episodeNumber": number},
+            }
+            for number in [1, 2]
+        ]
+        for index, (state, headline) in enumerate([
+            ("downloading", "Downloading:"),
+            ("stoppedDL", "Download stopped:"),
+            ("error", "Download errored:"),
+            ("stalledDL", "Download stalled (waiting for peers):"),
+            ("downloading", "Downloading:"),
+            ("uploading", "Downloaded; waiting for import:"),
+        ]):
+            for torrent in torrents:
+                torrent["state"] = state
+                torrent["progress"] = 1 if state == "uploading" else 0.25
+            wait_for(lambda: len(messages) >= 4 + 2 * index)
+            self.assertEqual(len(messages), 4 + 2 * index)
+            self.assertTrue(all(
+                message.startswith(headline) for message in messages[-2:]
+            ))
+        self.assertFalse(any("Ready to watch:" in message for message in messages))
+        stop(process)
+        old_heartbeat = (root / "sync-heartbeat").stat().st_mtime_ns
+        process = start()
+        wait_for(lambda: (root / "sync-heartbeat").stat().st_mtime_ns > old_heartbeat)
+        first_heartbeat = (root / "sync-heartbeat").stat().st_mtime_ns
+        wait_for(lambda: (root / "sync-heartbeat").stat().st_mtime_ns > first_heartbeat)
+        self.assertEqual(len(messages), 14)
+        recovery_heartbeat = (root / "sync-heartbeat").stat().st_mtime_ns
+        qbit_outage.set()
+        wait_for(qbit_failed.is_set)
+        for file_id in [1, 2]:
+            webhook("sonarr", {
+                "eventType": "Download", "downloadId": tv_hash, "series": series,
+                "episodes": [{"seasonNumber": 1, "episodeNumber": file_id}],
+                "episodeFile": {"id": file_id},
+            })
+        wait_for(lambda: len(messages) == 16)
+        self.assertTrue(all("Ready to watch:" in message for message in messages[-2:]))
+        for file_id in [1, 2]:
+            histories["sonarr"].append({
+                "id": file_id, "eventType": "downloadFolderImported",
+                "downloadId": tv_hash, "series": series,
+                "episode": {"seasonNumber": 1, "episodeNumber": file_id},
+                "data": {"fileId": str(file_id)},
+            })
+        qbit_outage.clear()
+        wait_for(lambda: (root / "sync-heartbeat").stat().st_mtime_ns > recovery_heartbeat)
+        self.assertEqual(len(messages), 16)
 
 
 if __name__ == "__main__":

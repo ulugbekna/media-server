@@ -14,7 +14,7 @@ A drop-in, one-command Docker setup for the stack from
 | Plex         | Netflix-like player (proprietary)    | http://localhost:32400  |
 | Gluetun      | (optional) VPN for qBittorrent       | —                       |
 | Searcharr    | (optional) Telegram bot for requests | (Telegram chat)         |
-| Status sync  | (with Telegram) movie status updates | (background service)    |
+| Status sync  | (with Telegram) request/torrent status | (background service)  |
 | Disk guard   | (with Telegram) low-space protection | (background service)    |
 
 > The dev.to article uses **Jackett** as the indexer proxy. This stack uses
@@ -1598,10 +1598,11 @@ The script:
   Searcharr, which does not retry a failed client initialization.
 - Starts the low-space disk guard documented under
   [Automatic low-space guard](#automatic-low-space-guard-with-telegram).
-- Starts `telegram-status-sync`, which maintains one internal Radarr webhook
-  and sends its events to the currently authorized Searcharr users. Later user
-  enrolments and revocations apply automatically; Radarr never receives the
-  bot token or chat IDs.
+- Starts `telegram-status-sync`, which maintains internal Radarr and Sonarr
+  webhooks and checks qBittorrent for download-state changes. It sends updates
+  to the currently authorized Searcharr users. Later user enrolments and
+  revocations apply automatically; neither media manager receives the bot
+  token or chat IDs.
 - Prints the bot password at the end. Save it.
 
 ### 4. Use the bot
@@ -1618,25 +1619,52 @@ Tap the "Add" button on the result; Sonarr/Radarr take over from there.
 Every item added via the bot is auto-tagged `telegram` in Sonarr/Radarr so
 you can filter or set tag-specific rules later.
 
-### Movie download status
+### Request and download status
 
 There are three distinct states:
 
-1. **Downloading:** Radarr → **Activity → Queue** shows progress and errors.
-2. **Downloaded but not imported:** qBittorrent shows 100%, but Radarr's queue
-   still contains the movie with an import warning.
-3. **Ready to watch:** the Radarr movie page says **Downloaded**, has a non-zero
-   file size, and the movie appears in Plex after its library scan.
+1. **Downloading:** Sonarr/Radarr → **Activity → Queue** shows progress and errors.
+2. **Downloaded but not imported:** qBittorrent shows 100%, but the media
+   manager has not yet imported the file.
+3. **Ready to watch:** Sonarr/Radarr has imported the file. Plex may still
+   need its next library scan before displaying it.
 
-The same Telegram bot sends every authorized Searcharr user updates when a
-movie is added, grabbed, imported/upgraded, or requires manual intervention.
-Radarr sends one internal webhook; `telegram-status-sync` refreshes and
+The same Telegram bot automatically sends every authorized Searcharr user
+updates for both movies and TV shows:
+
+- **Added / waiting for a release:** the request exists, but this is not
+  confirmation that a torrent was found.
+- **Torrent found:** Sonarr/Radarr grabbed a release. This is not yet
+  confirmation that qBittorrent is downloading it.
+- **Fetching metadata, queued, downloading, stalled, stopped, or errored:**
+  the current qBittorrent state, with a progress snapshot. Stopped includes
+  both older "paused" states and current qBittorrent "stopped" states.
+- **Downloaded; waiting for import:** the torrent finished, but it is not
+  yet a ready-to-watch notification.
+- **Ready to watch / upgrade ready**, or **action needed** with import warnings.
+
+Torrent states are checked every 60 seconds. Only state changes send messages,
+not every percentage change; resuming a stopped download sends a new update.
+The first check reports current queued downloads once, and remembered states
+survive restarts. TV season packs produce one torrent-state update rather than
+one per episode; individual episode imports still get their own ready messages.
+Only torrents tracked in Sonarr/Radarr's queues are reported, not unrelated
+qBittorrent downloads. As with the existing lifecycle notifications, these
+updates are shared with all authorized users, not only the requester.
+
+Each media manager sends one internal webhook; `telegram-status-sync` refreshes and
 persists the authorized-user list, then durably queues one delivery per
-cached recipient before acknowledging Radarr. Successful deliveries are removed;
+cached recipient before acknowledging the webhook. Successful deliveries are removed;
 failures retry with backoff, and revocations cancel pending deliveries without
-storing raw chat IDs. It also reconciles Radarr history/queue records, so
+storing raw chat IDs. It also reconciles both managers' history/queue records, so
 grab/import events emitted during a container-restart race are recovered
 without duplicate alerts. Searcharr continues to own incoming commands.
+
+qBittorrent is queried read-only over the trusted Compose network, using the
+same access as the disk guard. The service tries `gluetun:8080` first, then
+`qbittorrent:8080`; override `TELEGRAM_STATUS_QBITTORRENT_URLS` in `.env` for a
+custom deployment. A qBittorrent outage is logged and makes the sync healthcheck
+stale, but does not stop movie/TV webhook deliveries or history recovery.
 
 ```powershell
 # Inspect synchronization without printing any identifiers or secrets:
@@ -1747,9 +1775,10 @@ Overseerr's Telegram integration only **sends notifications** to a channel
 (e.g. "movie X is ready"). It does **not** accept incoming requests via chat.
 For two-way request flow you need a separate bot like Searcharr.
 
-The scaffold uses Radarr's native lifecycle events through an internal webhook
-because Radarr knows the exact grab/import/manual-intervention state. The bot
-token and chat IDs remain inside the status service rather than Radarr.
+The scaffold uses Sonarr/Radarr's native lifecycle events through internal
+webhooks because they know the exact grab/import/manual-intervention state,
+plus read-only qBittorrent polling for torrent-state changes. The bot token
+and chat IDs remain inside the status service rather than the media managers.
 Overseerr's notification channel remains optional and can coexist, but enabling
 matching events there may produce duplicate messages.
 
@@ -1765,7 +1794,7 @@ matching events there may produce duplicate messages.
 | `setup.ps1` blocked by execution policy        | `powershell -ExecutionPolicy Bypass -File .\setup.ps1`                                                |
 | Sonarr/Radarr can't reach Prowlarr or qBittorrent | Use the **service name** as the hostname (`prowlarr`, `qbittorrent`), not `localhost` or `127.0.0.1`. |
 | `disk-guard` is unhealthy | Run `docker logs disk-guard`. HTTP 403 means qBittorrent did not trust the Compose network; other explicit errors identify unavailable qBittorrent, Telegram, Searcharr DB, or state storage. The guard does not auto-resume anything after recovery. |
-| `telegram-status-sync` is unhealthy | Run `docker logs telegram-status-sync`. It needs readable Searcharr settings/users and authenticated access to Radarr. It never logs the token or chat IDs. |
+| `telegram-status-sync` is unhealthy | Run `docker logs telegram-status-sync`. It needs readable Searcharr settings/users, authenticated access to Radarr and enabled Sonarr, and trusted-network access to qBittorrent. It never logs the token or chat IDs. |
 | `localhost:8989` / `localhost:7878` keeps opening a **native** Sonarr/Radarr you installed earlier (not the Docker container) | A native install owns the port; Docker silently fails to publish. Fix: [Already running Sonarr/Radarr natively on this machine?](#already-running-sonarrradarr-natively-on-this-machine) |
 | Can't reach Sonarr/Radarr/Prowlarr/qBittorrent from another LAN device | By design — admin UIs are bound to `127.0.0.1` on the mini-PC. Use the SSH tunnel pattern in [Remote management](#remote-management-ssh). |
 | Prowlarr: indexer red, error "Cloudflare challenge" | Add the FlareSolverr container (see Prowlarr section), then in Prowlarr → Settings → Indexers → Add Indexer Proxy → FlareSolverr with host `http://flaresolverr:8191/`. |
