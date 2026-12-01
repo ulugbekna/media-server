@@ -10,6 +10,7 @@ import sqlite3
 import time
 import urllib.parse
 from pathlib import Path
+from contextlib import closing
 from typing import Callable, Dict, List
 
 from telegram_status_sync.cards import (
@@ -24,7 +25,7 @@ def signature(token: str, body: bytes) -> str:
 def user_role(database: Path, chat_id: str) -> int:
     uri = "file:" + urllib.parse.quote(str(database), safe="/:") + "?mode=ro"
     try:
-        with sqlite3.connect(uri, uri=True, timeout=5) as connection:
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
             row = connection.execute(
                 "SELECT admin FROM users WHERE id=?", (chat_id,),
             ).fetchone()

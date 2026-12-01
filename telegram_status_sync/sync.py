@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set
 
@@ -391,7 +392,7 @@ class EventStore:
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
         key = f"card-snapshot:{update.key}"
         try:
-            with sqlite3.connect(self.path, timeout=10) as connection:
+            with closing(sqlite3.connect(self.path, timeout=10)) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT value FROM metadata WHERE key=?", (key,),

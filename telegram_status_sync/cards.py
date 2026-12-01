@@ -10,7 +10,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Protocol, Tuple
 
@@ -283,8 +283,9 @@ class CardStore:
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         try:
-            with sqlite3.connect(self.path, timeout=10) as connection:
-                yield connection
+            with closing(sqlite3.connect(self.path, timeout=10)) as connection:
+                with connection:
+                    yield connection
         except sqlite3.Error as error:
             raise CardError("Could not save or read request-card state.") from error
 
@@ -409,14 +410,20 @@ def render(card: Card, view: View) -> str:
         else:
             lines.append("Plex may need its next library scan.")
     if update.warnings:
-        lines += ["", escaped(update.warnings[0], 220)]
+        warning = "The media manager needs attention. Open Details for the reason."
+        if any(
+            phrase in text.lower() for text in update.warnings
+            for phrase in ("not enough free space", "no space left", "disk full")
+        ):
+            warning = "Not enough free storage to finish this request."
+        lines += ["", warning]
     if view.details:
         lines += ["", "<b>Download details</b>"]
         for item in downloads[:5]:
             label = item.release or ", ".join(item.episodes) or "Download"
             lines.append(escaped(label, 220))
             lines.append(escaped(f"{item.quality + ' / ' if item.quality else ''}{item.state}"))
-        for warning in update.warnings[1:5]:
+        for warning in update.warnings[:5]:
             lines.append(escaped(warning, 220))
         if len(downloads) > 5:
             lines.append(f"+{len(downloads) - 5} more downloads")

@@ -286,6 +286,15 @@ class RequestCardTests(unittest.TestCase):
         self.assertNotIn("Import blocked", text)
         self.assertIn("Plex may need its next library scan", text)
 
+    def test_import_warning_filenames_are_only_shown_in_details(self):
+        update = self.update()
+        update.warnings = ["Import failed for PRIVATE.RELEASE.1080p.mkv"]
+        card = self.store.cards.apply(1, update)
+        view = self.view()
+        self.assertNotIn("PRIVATE.RELEASE", render(card, view))
+        view.details = True
+        self.assertIn("PRIVATE.RELEASE", render(card, view))
+
     def test_deleted_card_is_replaced_but_other_api_errors_are_not_hidden(self):
         self.deliver(self.update())
         old_id = self.view().message_id
