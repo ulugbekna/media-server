@@ -1613,6 +1613,7 @@ In Telegram, message your bot:
 /start <password shown by the setup script>
 /movie inception
 /series severance
+/requests
 ```
 
 Tap the "Add" button on the result; Sonarr/Radarr take over from there.
@@ -1626,7 +1627,7 @@ There are three distinct states:
 1. **Downloading:** Sonarr/Radarr → **Activity → Queue** shows progress and errors.
 2. **Downloaded but not imported:** qBittorrent shows 100%, but the media
    manager has not yet imported the file.
-3. **Ready to watch:** Sonarr/Radarr has imported the file. Plex may still
+3. **Added to library:** Sonarr/Radarr has imported the file. Plex may still
    need its next library scan before displaying it.
 
 The same Telegram bot automatically sends every authorized Searcharr user
@@ -1641,16 +1642,41 @@ updates for both movies and TV shows:
   both older "paused" states and current qBittorrent "stopped" states.
 - **Downloaded; waiting for import:** the torrent finished, but it is not
   yet a ready-to-watch notification.
-- **Ready to watch / upgrade ready**, or **action needed** with import warnings.
+- **Added to library**, or **needs attention** with import warnings. Importing
+  into Sonarr/Radarr does not itself confirm Plex availability.
 
-Torrent states are checked every 60 seconds. Only state changes send messages,
-not every percentage change; resuming a stopped download sends a new update.
-The first check reports current queued downloads once, and remembered states
-survive restarts. TV season packs produce one torrent-state update rather than
-one per episode; individual episode imports still get their own ready messages.
-Only torrents tracked in Sonarr/Radarr's queues are reported, not unrelated
-qBittorrent downloads. As with the existing lifecycle notifications, these
-updates are shared with all authorized users, not only the requester.
+Each authorized user receives one persistent card per movie or TV series.
+Cards use a compact progress bar, downloaded/total size, and speed/ETA when
+available. They update in place every 60 seconds instead of filling the chat
+with percentage updates. TV cards combine multiple torrents and distinguish
+partial episode imports from other downloads which are still in progress.
+Torrent release filenames and technical quality labels are hidden by default.
+
+Card buttons:
+
+- **Details / Back:** expand or hide technical download information.
+- **Refresh:** request a fresh check from the media managers and qBittorrent.
+- **Mute / Unmute alerts:** change milestone alerts for this request in your
+  own chat only. Muted cards continue updating.
+- **Pause / Resume downloads (administrators only):** confirm an action for
+  this movie/series's eligible incomplete downloads. Completed/seeding and
+  unrelated torrents are never targeted. Confirmations expire after a minute,
+  permissions and targets are rechecked, and cards report observed state rather
+  than assuming the command worked. Resume fails closed unless the disk guard
+  is fresh and storage passes its existing 5 GiB / 10 GiB protection thresholds.
+
+New, short alerts call attention to stopped/errored downloads and new library
+imports. Waiting-for-peers alerts require two continuous minutes; transient
+stalls update the card silently. Routine progress, queue changes, and resuming
+downloads edit the card without another chat message. Cards, message IDs,
+per-user preferences, and pending deliveries survive restarts.
+
+Use **/requests** or Telegram's command menu for a paginated overview in a
+private bot chat. The overview includes current queued downloads and requests
+observed since cards were enabled, not the entire existing media library.
+Requests remain shared with all authorized users, not only the requester.
+Authenticate with the existing admin password to enable download controls;
+being an enrolled regular user does not grant administrator privileges.
 
 Each media manager sends one internal webhook; `telegram-status-sync` refreshes and
 persists the authorized-user list, then durably queues one delivery per
@@ -1658,10 +1684,15 @@ cached recipient before acknowledging the webhook. Successful deliveries are rem
 failures retry with backoff, and revocations cancel pending deliveries without
 storing raw chat IDs. It also reconciles both managers' history/queue records, so
 grab/import events emitted during a container-restart race are recovered
-without duplicate alerts. Searcharr continues to own incoming commands.
+without duplicate alerts. A small launcher composes Searcharr's existing
+search/authentication handlers with the new controls. It remains the only
+Telegram update poller; dependency files are not patched. UI actions are signed
+over the internal Compose network, authorized against the live Searcharr user
+database, and bound to the card and private chat which own them.
 
-qBittorrent is queried read-only over the trusted Compose network, using the
-same access as the disk guard. The service tries `gluetun:8080` first, then
+qBittorrent status queries are read-only; only explicit, confirmed administrator
+actions start/stop downloads. The service uses the same trusted Compose network
+access as the disk guard. It tries `gluetun:8080` first, then
 `qbittorrent:8080`; override `TELEGRAM_STATUS_QBITTORRENT_URLS` in `.env` for a
 custom deployment. A qBittorrent outage is logged and makes the sync healthcheck
 stale, but does not stop movie/TV webhook deliveries or history recovery.
@@ -1674,6 +1705,10 @@ docker logs --tail 50 telegram-status-sync
 # singleton service; do not run a second worker against the same state DB.
 docker restart telegram-status-sync
 ```
+
+After updating an existing installation, recreate both `searcharr` and
+`telegram-status-sync` using your usual Compose override chain so that the new
+launcher and code-folder mounts take effect.
 
 ### Authentication model (read this)
 
@@ -1695,7 +1730,7 @@ between your stack and any stranger who guesses your bot's name.
 4. **There are two passwords:**
    - `searcharr_password` — regular user. Can search & add content.
    - `searcharr_admin_password` — admin. Everything above plus `/users`
-     (list, promote, revoke).
+     (list, promote, revoke) and confirmed pause/resume controls.
    Both are generated by the setup script and printed at the end.
 5. **Every request is tagged with the requester's Telegram username** in
    Sonarr/Radarr (we set `sonarr_tag_with_username=True` and

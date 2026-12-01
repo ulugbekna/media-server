@@ -25,6 +25,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set
 
+from telegram_status_sync.actions import Controller, ensure_resume_safe, user_role
+from telegram_status_sync.cards import (
+    Card, CardError, CardMessenger, CardStore, CardUpdate, Download,
+    UnavailableRecipient,
+)
+
 
 DEFAULT_SETTINGS_PATH = Path("/searcharr/settings.py")
 DEFAULT_DATABASE_PATH = Path("/searcharr/searcharr.db")
@@ -105,6 +111,7 @@ class Delivery:
     recipient_digest: str
     message: str
     attempts: int
+    card_data: Optional[str] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -249,6 +256,11 @@ class EventStore:
                     )
                     """
                 )
+                columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(events)")
+                }
+                if "card_data" not in columns:
+                    connection.execute("ALTER TABLE events ADD COLUMN card_data TEXT")
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS seen_events (
@@ -299,6 +311,7 @@ class EventStore:
             raise SyncError(
                 f"could not initialize status event store ({type(error).__name__})"
             ) from error
+        self.cards = CardStore(path)
 
     def enqueue(
         self,
@@ -307,11 +320,12 @@ class EventStore:
         dedupe_key: str,
         *,
         clock: Callable[[], float] = time.time,
+        card_data: Optional[str] = None,
     ) -> int:
         try:
             with sqlite3.connect(self.path, timeout=10) as connection:
                 return self._enqueue(
-                    connection, message, recipient_digests, dedupe_key, clock()
+                    connection, message, recipient_digests, dedupe_key, clock(), card_data,
                 )
         except sqlite3.Error as error:
             raise SyncError(
@@ -325,6 +339,7 @@ class EventStore:
         recipient_digests: Sequence[str],
         dedupe_key: str,
         now: float,
+        card_data: Optional[str] = None,
     ) -> int:
         inserted = connection.execute(
             "INSERT OR IGNORE INTO seen_events (dedupe_key, seen_at) VALUES (?, ?)",
@@ -333,8 +348,8 @@ class EventStore:
         if inserted == 0 or not recipient_digests:
             return 0
         cursor = connection.execute(
-            "INSERT INTO events (message, created_at) VALUES (?, ?)",
-            (message, now),
+            "INSERT INTO events (message, created_at, card_data) VALUES (?, ?, ?)",
+            (message, now, card_data),
         )
         event_id = int(cursor.lastrowid)
         connection.executemany(
@@ -347,41 +362,6 @@ class EventStore:
             [(event_id, digest) for digest in recipient_digests],
         )
         return event_id
-
-    def enqueue_download_state(
-        self,
-        download_key: str,
-        state: str,
-        message: str,
-        recipient_digests: Sequence[str],
-    ) -> int:
-        try:
-            with sqlite3.connect(self.path, timeout=10) as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                previous = connection.execute(
-                    "SELECT state, revision FROM download_states WHERE download_key = ?",
-                    (download_key,),
-                ).fetchone()
-                if previous is not None and previous[0] == state:
-                    return 0
-                revision = 1 if previous is None else previous[1] + 1
-                connection.execute(
-                    """
-                    INSERT INTO download_states (download_key, state, revision)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(download_key) DO UPDATE SET
-                        state = excluded.state, revision = excluded.revision
-                    """,
-                    (download_key, state, revision),
-                )
-                return self._enqueue(
-                    connection, message, recipient_digests,
-                    f"state:{download_key}:{revision}", time.time(),
-                )
-        except sqlite3.Error as error:
-            raise SyncError(
-                f"could not persist download state ({type(error).__name__})"
-            ) from error
 
     def mark_seen(
         self,
@@ -402,6 +382,35 @@ class EventStore:
             raise SyncError(
                 f"could not baseline status history ({type(error).__name__})"
             ) from error
+
+    def enqueue_snapshot(
+        self, update: CardUpdate, recipient_digests: Sequence[str]
+    ) -> int:
+        data = dataclasses.asdict(update)
+        data["checked_at"] = int(update.checked_at // 60)
+        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        key = f"card-snapshot:{update.key}"
+        try:
+            with sqlite3.connect(self.path, timeout=10) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT value FROM metadata WHERE key=?", (key,),
+                ).fetchone()
+                previous = json.loads(row[0]) if row else {}
+                if previous.get("fingerprint") == fingerprint:
+                    return 0
+                revision = int(previous.get("revision", 0)) + 1
+                connection.execute(
+                    "INSERT INTO metadata VALUES (?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, json.dumps({"fingerprint": fingerprint, "revision": revision})),
+                )
+                return self._enqueue(
+                    connection, update.title, recipient_digests,
+                    f"{key}:{revision}", time.time(), update.encode(),
+                )
+        except (sqlite3.Error, json.JSONDecodeError, TypeError, ValueError) as error:
+            raise SyncError("could not persist request-card snapshot") from error
 
     def cache_recipients(self, recipient_digests: Sequence[str]) -> None:
         try:
@@ -508,7 +517,7 @@ class EventStore:
                 connection.execute("BEGIN IMMEDIATE")
                 rows = connection.execute(
                     """
-                    SELECT d.event_id, d.recipient_digest, e.message, d.attempts
+                    SELECT d.event_id, d.recipient_digest, e.message, d.attempts, e.card_data
                     FROM deliveries d
                     JOIN events e ON e.id = d.event_id
                     WHERE d.next_attempt_at <= ? AND d.claimed_until <= ?
@@ -537,6 +546,7 @@ class EventStore:
                 recipient_digest=str(row[1]),
                 message=str(row[2]),
                 attempts=int(row[3]),
+                card_data=row[4],
             )
             for row in rows
         ]
@@ -653,6 +663,7 @@ class HttpTransport:
         headers: Optional[Dict[str, str]] = None,
         body: Optional[bytes] = None,
         allow_retries: bool = True,
+        accepted_statuses: Sequence[int] = (),
     ) -> bytes:
         last_error: Optional[SyncError] = None
         for attempt in range(1, self.attempts + 1):
@@ -673,6 +684,11 @@ class HttpTransport:
                         raise SyncError(f"{operation} returned HTTP {status}")
                     return response_body
             except urllib.error.HTTPError as error:
+                if error.code in accepted_statuses:
+                    try:
+                        return error.read()
+                    finally:
+                        error.close()
                 if (
                     operation == "Telegram movie-status sendMessage"
                     and error.code in {400, 403}
@@ -771,6 +787,7 @@ class HttpTransport:
                 "User-Agent": "telegram-status-sync/1",
             },
             body=urllib.parse.urlencode(fields).encode("utf-8"),
+            accepted_statuses=(400, 403) if operation.startswith("Telegram ") else (),
         )
         try:
             return json.loads(response_body.decode("utf-8"))
@@ -1057,21 +1074,25 @@ def _title(payload: Dict[str, object]) -> str:
         title = title.strip()
         if isinstance(year, int) and year > 0:
             title = f"{title} ({year})"
-        episodes = payload.get("episodes", [])
-        if isinstance(episodes, list):
-            labels = sorted({
-                f"S{episode['seasonNumber']:02d}E{episode['episodeNumber']:02d}"
-                for episode in episodes
-                if isinstance(episode, dict)
-                and isinstance(episode.get("seasonNumber"), int)
-                and isinstance(episode.get("episodeNumber"), int)
-            })
-            if labels:
-                title += " - " + ", ".join(labels[:5])
-                if len(labels) > 5:
-                    title += f" (+{len(labels) - 5} episodes)"
+        labels = _episode_codes(payload.get("episodes", []))
+        if labels:
+            title += " - " + ", ".join(labels[:5])
+            if len(labels) > 5:
+                title += f" (+{len(labels) - 5} episodes)"
         return title
     return "Unknown series" if "series" in payload else "Unknown movie"
+
+
+def _episode_codes(value: object) -> List[str]:
+    if not isinstance(value, list):
+        return []
+    return sorted({
+        f"S{episode['seasonNumber']:02d}E{episode['episodeNumber']:02d}"
+        for episode in value
+        if isinstance(episode, dict)
+        and isinstance(episode.get("seasonNumber"), int)
+        and isinstance(episode.get("episodeNumber"), int)
+    })
 
 
 def _metadata_link(payload: Dict[str, object]) -> Optional[str]:
@@ -1113,6 +1134,34 @@ def _normalized_status_messages(value: object) -> List[str]:
     return sorted(set(details))
 
 
+def card_update(payload: Dict[str, object], app: str) -> Optional[CardUpdate]:
+    if str(payload.get("eventType", "")).lower() == "test":
+        return None
+    media = payload.get("series") if app == "sonarr" else _movie(payload)
+    if not isinstance(media, dict):
+        return None
+    media_id = media.get("id")
+    if isinstance(media_id, bool) or not isinstance(media_id, int) or media_id <= 0:
+        LOGGER.warning(
+            "%s event has no media ID; retaining its plain-text notification", app.title(),
+        )
+        return None
+    base = {"series" if app == "sonarr" else "movie": media}
+    episode_file = payload.get("episodeFile") or payload.get("movieFile")
+    import_id = (
+        str(episode_file.get("id", "")) if isinstance(episode_file, dict) else ""
+    )
+    return CardUpdate(
+        key=f"{app}:{media_id}", app=app, title=_title(base),
+        kind=str(payload.get("eventType", "")).lower(),
+        link=_metadata_link(base) or "",
+        download_id=str(payload.get("downloadId") or "").upper(),
+        episodes=_episode_codes(payload.get("episodes", [])),
+        warnings=_normalized_status_messages(payload.get("downloadStatusMessages")),
+        import_id=import_id,
+    )
+
+
 def format_event(payload: Dict[str, object]) -> str:
     event_type = str(payload.get("eventType", "")).lower()
     title = _title(payload)
@@ -1127,7 +1176,7 @@ def format_event(payload: Dict[str, object]) -> str:
     elif event_type == "grab":
         headline = f"Torrent found: {title}"
     elif event_type == "download":
-        action = "Upgrade ready" if payload.get("isUpgrade") is True else "Ready to watch"
+        action = "Upgrade added to library" if payload.get("isUpgrade") is True else "Added to library"
         headline = f"{action}: {title}"
     elif event_type == "manualinteractionrequired":
         headline = f"Action needed: {title}"
@@ -1289,15 +1338,19 @@ def _recover_records(
                 (
                     event_dedupe_key(payload, app),
                     format_event(payload),
+                    card_update(payload, app),
                 )
             )
     if store.metadata(metadata_key) is None:
-        store.mark_seen([key for key, _ in candidates])
+        store.mark_seen([key for key, _, _ in candidates])
         store.set_metadata(metadata_key, "1")
         return 0
     recovered = 0
-    for dedupe_key, message in reversed(candidates):
-        if store.enqueue(message, recipient_digests, dedupe_key):
+    for dedupe_key, message, card in reversed(candidates):
+        if store.enqueue(
+            message, recipient_digests, dedupe_key,
+            card_data=card.encode() if card else None,
+        ):
             recovered += 1
     return recovered
 
@@ -1326,14 +1379,20 @@ def recover_arr_state(
         payload = _history_payload(record)
         if payload is not None:
             history_candidates.append(
-                (event_dedupe_key(payload, client.app), format_event(payload))
+                (
+                    event_dedupe_key(payload, client.app), format_event(payload),
+                    card_update(payload, client.app),
+                )
             )
     recovered = 0
     if last_history_id is None:
-        store.mark_seen([key for key, _ in history_candidates])
+        store.mark_seen([key for key, _, _ in history_candidates])
     else:
-        for dedupe_key, message in reversed(history_candidates):
-            if store.enqueue(message, recipient_digests, dedupe_key):
+        for dedupe_key, message, card in reversed(history_candidates):
+            if store.enqueue(
+                message, recipient_digests, dedupe_key,
+                card_data=card.encode() if card else None,
+            ):
                 recovered += 1
     if history_ids:
         store.set_metadata(f"{prefix}history_max_id", str(max(history_ids)))
@@ -1392,6 +1451,20 @@ class QBittorrentClient:
             f"{last_error}"
         )
 
+    def set_running(self, hashes: Sequence[str], running: bool) -> None:
+        if not hashes:
+            raise SyncError("no eligible downloads were selected")
+        # A fresh torrent query selects the working endpoint before every action.
+        operation = "start" if running else "stop"
+        self.transport.request(
+            method="POST",
+            url=f"{self.urls[0]}/api/v2/torrents/{operation}",
+            operation=f"qBittorrent {operation} request",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode({"hashes": "|".join(hashes)}).encode(),
+            allow_retries=False,
+        )
+
 
 def _torrent_state(torrent: Dict[str, object]) -> str:
     state = torrent.get("state")
@@ -1435,6 +1508,32 @@ def _torrent_state(torrent: Dict[str, object]) -> str:
     return states[state]
 
 
+def download_targets(
+    card: Card, running: bool, config: SyncConfig, client: QBittorrentClient,
+) -> List[str]:
+    from disk_guard.guard import GuardError, select_stoppable_hashes
+
+    tracked = set()
+    for record in ArrClient(config, client.transport, card.update.app).queue():
+        media = record.get("series" if card.update.app == "sonarr" else "movie")
+        if isinstance(media, dict) and f"{card.update.app}:{media.get('id')}" == card.update.key:
+            download_id = record.get("downloadId")
+            if isinstance(download_id, str):
+                tracked.add(download_id.upper())
+    torrents = client.torrents()
+    selected = [torrent for key, torrent in torrents.items() if key in tracked]
+    if running:
+        return sorted(
+            str(item["hash"]).upper() for item in selected
+            if item.get("state") in {"stoppedDL", "pausedDL"}
+            and _measurement(item, "progress") < 1
+        )
+    try:
+        return sorted(value.upper() for value in select_stoppable_hashes(selected))
+    except GuardError as error:
+        raise CardError("The live download states could not be verified.") from error
+
+
 def notify_download_states(
     app: str,
     records: Sequence[Dict[str, object]],
@@ -1459,7 +1558,7 @@ def notify_download_states(
             continue
         downloads.setdefault(download_id.upper(), []).append(record)
 
-    changed = 0
+    updates: Dict[str, CardUpdate] = {}
     for download_id, entries in downloads.items():
         record = entries[0]
         payload = {
@@ -1472,41 +1571,80 @@ def notify_download_states(
                 if isinstance(record.get("series"), dict) else {}
             ),
         }
-        title = _title(payload)
+        payload["eventType"] = "Queue"
+        update = card_update(payload, app)
+        if update is None:
+            continue
+        current = updates.setdefault(update.key, update)
         torrent = torrents.get(download_id)
         if torrent is None:
             state = "unavailable"
-            message = (
-                f"Download unavailable: {title}\n"
-                "Still tracked by the media manager, but not listed in qBittorrent."
-            )
+            progress = 0.0
         else:
             state = _torrent_state(torrent)
-            headline = {
-                "error": "Download errored",
-                "missing files": "Download errored (missing files)",
-                "downloaded": "Downloaded; waiting for import",
-                "stalled": "Download stalled (waiting for peers)",
-                "stopped": "Download stopped",
-                "queued": "Download queued",
-                "unknown": "Download state unknown",
-            }.get(state, state.capitalize())
-            message = f"{headline}: {title}"
-            message += f"\nProgress: {torrent['progress'] * 100:.1f}%"
-        release_title = record.get("title")
-        if isinstance(release_title, str) and release_title:
-            message += f"\nRelease: {release_title}"
-        if store.enqueue_download_state(
-            f"{app}:{download_id}", state,
-            message[:MAX_TELEGRAM_MESSAGE_BYTES], recipient_digests,
-        ):
+            progress = _measurement(torrent, "progress")
+        quality = record.get("quality")
+        quality_data = quality.get("quality") if isinstance(quality, dict) else None
+        current.downloads.append(Download(
+            download_id=download_id, state=state, progress=progress,
+            release=str(record.get("title") or ""),
+            quality=str(quality_data.get("name") or "") if isinstance(quality_data, dict) else "",
+            episodes=_episode_codes([item.get("episode") for item in entries]),
+            warnings=sorted({
+                warning for entry in entries
+                for warning in _normalized_status_messages(entry.get("statusMessages"))
+            }),
+            size=_measurement(torrent, "size") if torrent else 0,
+            completed=_measurement(torrent, "completed") if torrent else 0,
+            speed=_measurement(torrent, "dlspeed") if torrent else 0,
+            eta=_measurement(torrent, "eta") if torrent else 0,
+        ))
+    for card in store.cards.cards(app):
+        if card.active_downloads() and card.update.key not in updates:
+            updates[card.update.key] = CardUpdate(
+                key=card.update.key, app=app, title=card.update.title,
+                kind="queue", link=card.update.link,
+            )
+    changed = 0
+    for update in updates.values():
+        update.downloads.sort(key=lambda item: item.download_id)
+        if store.enqueue_snapshot(update, recipient_digests):
             changed += 1
     return changed
 
 
+def _measurement(torrent: Dict[str, object], key: str) -> float:
+    value = torrent.get(key, 0)
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        or not math.isfinite(value) or value < 0
+    ):
+        raise SyncError(f"qBittorrent returned invalid {key}")
+    return float(value)
+
+
 class TelegramNotifier:
-    def __init__(self, transport: HttpTransport) -> None:
+    def __init__(
+        self, transport: HttpTransport, store: Optional[EventStore] = None,
+        database_path: Path = DEFAULT_DATABASE_PATH,
+    ) -> None:
         self.transport = transport
+        self.store = store
+        self.database_path = database_path
+        self.messenger = CardMessenger(transport, store.cards) if store else None
+
+    def update_card(self, config: SyncConfig, chat_id: str, delivery: Delivery) -> None:
+        if self.store is None or self.messenger is None or delivery.card_data is None:
+            raise CardError("Request-card delivery is not configured.")
+        with self.store.cards.lock:
+            card = self.store.cards.apply(
+                delivery.event_id, CardUpdate.decode(delivery.card_data),
+            )
+            view = self.store.cards.view(card.update.key, recipient_digest(chat_id))
+            self.messenger.publish(
+                config.bot_token, chat_id, card, view,
+                user_role(self.database_path, chat_id) == 2,
+            )
 
     def send(self, bot_token: str, chat_id: str, message: str) -> None:
         response = self.transport.post_form(
@@ -1545,13 +1683,16 @@ def deliver_due(
         if chat_id is None:
             continue
         try:
-            notifier.send(config.bot_token, chat_id, delivery.message)
+            if delivery.card_data is None:
+                notifier.send(config.bot_token, chat_id, delivery.message)
+            else:
+                notifier.update_card(config, chat_id, delivery)
             store.mark_delivered(delivery)
             delivered += 1
-        except PermanentDeliveryError:
+        except (PermanentDeliveryError, UnavailableRecipient):
             store.mark_delivered(delivery)
             abandoned += 1
-        except SyncError:
+        except (SyncError, CardError):
             store.mark_retry(delivery, clock=clock)
             failed += 1
     return DeliveryResult(
@@ -1568,9 +1709,11 @@ class WebhookHandler(BaseHTTPRequestHandler):
     def log_message(self, format_string: str, *args: object) -> None:
         return
 
-    def _respond(self, status: int, body: bytes = b"") -> None:
+    def _respond(
+        self, status: int, body: bytes = b"", content_type: str = "text/plain"
+    ) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
@@ -1580,7 +1723,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self._respond(200, b"ok\n") if self.path == "/health" else self._respond(404)
 
     def do_POST(self) -> None:
-        if self.path not in {"/radarr", "/sonarr"}:
+        if self.path not in {"/radarr", "/sonarr", "/ui"}:
             self._respond(404)
             return
         try:
@@ -1591,19 +1734,36 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if content_length <= 0 or content_length > MAX_WEBHOOK_BYTES:
             self._respond(413)
             return
+        body = self.rfile.read(content_length)
+        if self.path == "/ui":
+            try:
+                if self.server.controller is None:
+                    raise CardError("Request controls are not configured.")
+                result = self.server.controller.handle(
+                    load_config(self.server.settings_path).bot_token, body,
+                    self.headers.get("X-Searcharr-Signature", ""),
+                )
+            except (CardError, SyncError) as error:
+                LOGGER.warning("request control failed: %s", error)
+                self._respond(400, json.dumps({"error": str(error)}).encode(), "application/json")
+                return
+            self._respond(200, json.dumps(result).encode(), "application/json")
+            return
         try:
-            payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, dict) or not payload.get("eventType"):
                 raise ValueError
             app = self.path[1:]
             if app == "sonarr" and not isinstance(payload.get("series"), dict):
                 raise SyncError("Sonarr webhook is missing its series")
             message = format_event(payload)
+            card = card_update(payload, app)
             recipient_digests = self.server.store.cached_recipients()
             self.server.store.enqueue(
                 message,
                 recipient_digests,
                 event_dedupe_key(payload, app),
+                card_data=card.encode() if card else None,
             )
             self.server.wake_worker.set()
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, SyncError):
@@ -1620,10 +1780,14 @@ class StatusServer(ThreadingHTTPServer):
         server_address: tuple,
         store: EventStore,
         wake_worker: threading.Event,
+        controller: Optional[Controller] = None,
+        settings_path: Path = DEFAULT_SETTINGS_PATH,
     ) -> None:
         super().__init__(server_address, WebhookHandler)
         self.store = store
         self.wake_worker = wake_worker
+        self.controller = controller
+        self.settings_path = settings_path
 
 
 def _write_heartbeat(path: Path, clock: Callable[[], float] = time.time) -> None:
@@ -1666,7 +1830,7 @@ def _event_worker(
                     result.revoked,
                     result.abandoned,
                 )
-        except SyncError as error:
+        except (SyncError, CardError) as error:
             LOGGER.error("status delivery worker failed: %s", error)
         wake_worker.wait(timeout=1)
         wake_worker.clear()
@@ -1697,7 +1861,10 @@ def healthcheck(
         cmdline = proc_cmdline_path.read_bytes()
         now = clock()
         if (
-            b"telegram-status-sync" not in cmdline
+            not (
+                b"telegram-status-sync" in cmdline
+                or b"telegram_status_sync.sync" in cmdline
+            )
             or not _heartbeat_is_fresh(
                 sync_heartbeat_path, max_age_seconds, now
             )
@@ -1801,8 +1968,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SyncError as error:
         LOGGER.error("invalid download status configuration: %s", error)
         return 2
-    notifier = TelegramNotifier(transport)
     store = EventStore(args.state_path)
+    notifier = TelegramNotifier(transport, store, args.database_path)
     while True:
         try:
             initial_chat_ids = read_authorized_chat_ids(args.database_path)
@@ -1823,10 +1990,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 time.sleep(1)
     wake_worker = threading.Event()
+    wake_sync = threading.Event()
+
+    def targets(card: Card, running: bool) -> List[str]:
+        return download_targets(card, running, load_config(args.settings_path), qbittorrent)
+
+    def control(hashes: List[str], running: bool) -> None:
+        if running:
+            ensure_resume_safe(
+                Path("/data"), Path("/disk-guard-state/incident-state.json"),
+            )
+        qbittorrent.set_running(hashes, running)
+
+    if notifier.messenger is None:
+        raise CardError("Request-card messaging was not initialized.")
+    controller = Controller(
+        store.cards, notifier.messenger, args.database_path,
+        recipient_digest, wake_sync.set, targets, control,
+    )
     server = StatusServer(
         ("0.0.0.0", args.listen_port),
         store,
         wake_worker,
+        controller,
+        args.settings_path,
     )
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(
@@ -1883,14 +2070,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             app.title(), recovered, changed,
                             result.created, result.updated, result.removed,
                         )
-                except SyncError as error:
+                except (SyncError, CardError) as error:
                     LOGGER.error("%s status synchronization failed: %s", app.title(), error)
                     cycle_ok = False
             if cycle_ok:
                 _write_heartbeat(args.sync_heartbeat_path)
             elif args.once:
                 return 1
-        except SyncError as error:
+        except (SyncError, CardError) as error:
             LOGGER.error("status synchronization failed: %s", error)
             if args.once:
                 return 1
@@ -1901,7 +2088,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 wake_worker.set()
                 time.sleep(0.1)
             return 0 if store.pending_count() == 0 else 1
-        time.sleep(args.poll_seconds)
+        wake_sync.wait(args.poll_seconds)
+        wake_sync.clear()
 
 
 if __name__ == "__main__":

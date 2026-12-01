@@ -26,14 +26,17 @@ services:
     image: toddrob/searcharr@sha256:a00fd7e02ea6ef0d7c6181fcf7f33929db0d9bda9283f871937d72c0113b1f48
     container_name: searcharr
     entrypoint: ["python3", "/opt/searcharr-readiness/readiness.py"]
-    command: ["--poll-seconds", "5", "--request-timeout-seconds", "3"]
+    command: ["--poll-seconds", "5", "--request-timeout-seconds", "3", "--searcharr-path", "/opt/searcharr-ui/searcharr.py"]
     volumes:
       - ${CONFIG_ROOT}/searcharr/data:/app/data
       - ${CONFIG_ROOT}/searcharr/logs:/app/logs
       - ./searcharr_readiness/readiness.py:/opt/searcharr-readiness/readiness.py:ro
+      - ./searcharr_ui:/opt/searcharr-ui:ro
+      - ./telegram_status_sync:/opt/telegram_status_sync:ro
     environment:
       - TZ=${TZ:-UTC}
       - PYTHONDONTWRITEBYTECODE=1
+      - PYTHONPATH=/opt
     healthcheck:
       test: ["CMD", "python3", "/opt/searcharr-readiness/readiness.py", "--healthcheck"]
       interval: 30s
@@ -51,17 +54,21 @@ services:
     # Sends movie, TV, and torrent-state updates to authorized Searcharr users.
     image: toddrob/searcharr@sha256:a00fd7e02ea6ef0d7c6181fcf7f33929db0d9bda9283f871937d72c0113b1f48
     container_name: telegram-status-sync
-    entrypoint: ["python3", "/opt/telegram-status-sync/sync.py"]
+    entrypoint: ["python3", "-m", "telegram_status_sync.sync"]
     command: ["--listen-port", "8081", "--poll-seconds", "60"]
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       - TZ=${TZ:-UTC}
       - PYTHONDONTWRITEBYTECODE=1
+      - PYTHONPATH=/opt
       - TELEGRAM_STATUS_QBITTORRENT_URLS=${TELEGRAM_STATUS_QBITTORRENT_URLS:-http://gluetun:8080,http://qbittorrent:8080}
     volumes:
       - ${CONFIG_ROOT}/searcharr/data:/searcharr:ro
       - ${CONFIG_ROOT}/telegram-status-sync:/state
-      - ./telegram_status_sync/sync.py:/opt/telegram-status-sync/sync.py:ro
+      - ./telegram_status_sync:/opt/telegram_status_sync:ro
+      - ./disk_guard:/opt/disk_guard:ro
+      - ${CONFIG_ROOT}/disk-guard:/disk-guard-state:ro
+      - ${DATA_ROOT}:/data:ro
     expose:
       - "8081"
     read_only: true
@@ -72,7 +79,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "python3", "/opt/telegram-status-sync/sync.py", "--healthcheck"]
+      test: ["CMD", "python3", "-m", "telegram_status_sync.sync", "--healthcheck"]
       interval: 60s
       timeout: 10s
       retries: 3
