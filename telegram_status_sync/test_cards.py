@@ -157,6 +157,21 @@ class RequestCardTests(unittest.TestCase):
         self.action("unmute", user=20)
         self.assertEqual(len(self.api.messages()), 3)
 
+    def test_resolving_one_problem_does_not_repeat_another_downloads_alert(self):
+        update = self.update("stopped")
+        update.downloads.append(Download("B" * 40, "stopped", 0.3))
+        self.deliver(update)
+        update = self.update()
+        update.downloads.append(Download("B" * 40, "stopped", 0.3))
+        self.deliver(update)
+        self.assertEqual(len(self.api.messages()), 1)
+        update = self.update("stalled")
+        update.checked_at = time.time() - 121
+        update.downloads.append(Download("B" * 40, "stopped", 0.3))
+        self.deliver(update)
+        self.assertEqual(len(self.api.messages()), 2)
+        self.assertIn("Waiting for peers for 2 minutes", self.api.messages()[-1]["text"])
+
     def test_stall_alert_requires_two_continuous_minutes_including_after_restart(self):
         update = self.update("stalled")
         update.checked_at = 100

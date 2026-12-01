@@ -506,8 +506,11 @@ class CardMessenger:
             "link_preview_options": '{"is_disabled":true}', "reply_markup": markup,
         }
         attention = card.attention(time.time())
+        current_problems = set(string_list(json.loads(attention))) if attention else set()
+        previous_problems = set(string_list(json.loads(view.attention))) if view.attention else set()
+        new_problems = current_problems - previous_problems
         fresh_import = len(card.imported_files) > view.imports
-        alert = (bool(attention) and attention != view.attention) or fresh_import
+        alert = bool(new_problems) or fresh_import
         first = view.message_id is None
         if not first and signature != view.signature:
             try:
@@ -531,7 +534,17 @@ class CardMessenger:
         view.signature = signature
         self.store.save_view(view)
         if alert and not first and not view.muted:
-            icon, status = card.status()
+            icon, status = "\u26a0\ufe0f", "Import needs attention"
+            for state, label in [
+                ("error", "Download error"),
+                ("missing files", "Files missing"),
+                ("unavailable", "Download not found in qBittorrent"),
+                ("stopped", "Stopped"),
+                ("stalled", "Waiting for peers for 2 minutes"),
+            ]:
+                if any(problem.endswith(":" + state) for problem in new_problems):
+                    status = label
+                    break
             if fresh_import:
                 icon = "\u2705"
                 status = (
@@ -540,6 +553,8 @@ class CardMessenger:
                 )
                 if card.active_downloads():
                     status += " \u00b7 Other downloads are still in progress"
+                if new_problems:
+                    status += " \u00b7 A download needs attention"
             self.call(token, "sendMessage", {
                 "chat_id": chat_id, "parse_mode": "HTML",
                 "text": f"{icon} <b>{escaped(card.update.title, 180)}</b>\n{status}",
