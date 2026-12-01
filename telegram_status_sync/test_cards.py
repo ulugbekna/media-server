@@ -1,16 +1,18 @@
 import io
 import json
 import sqlite3
+import sys
 import tempfile
 import time
 import unittest
 import urllib.error
 from html.parser import HTMLParser
 from pathlib import Path
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from disk_guard.guard import GIB, IncidentState, StateStore
-from searcharr_ui.searcharr import request_action
+from searcharr_ui.searcharr import help_with_requests, request_action
 from telegram_status_sync.actions import Controller, ensure_resume_safe, signature
 from telegram_status_sync.cards import (
     Card, CardError, CardUpdate, Download, keyboard, render,
@@ -398,6 +400,44 @@ class RequestCardTests(unittest.TestCase):
             self.assertTrue(args["url"].endswith("/torrents/" + endpoint))
             self.assertFalse(args["allow_retries"])
             self.assertIn(("A" * 40).encode(), args["body"])
+
+
+class BotHelpTests(unittest.IsolatedAsyncioTestCase):
+    async def check_help(self, role):
+        original = AsyncMock()
+        reply = AsyncMock()
+        update = SimpleNamespace(message=SimpleNamespace(
+            from_user=SimpleNamespace(id=10), reply_text=reply,
+        ))
+        with patch.dict(sys.modules, {
+            "bot.commands.help": SimpleNamespace(help_command=original),
+            "bot.utils.auth": SimpleNamespace(authenticated=Mock(return_value=role)),
+            "settings": SimpleNamespace(searcharr_start_command_aliases=["begin"]),
+        }):
+            await help_with_requests(update, None, None)
+        original.assert_awaited_once_with(update, None, None)
+        return reply
+
+    async def test_unauthenticated_help_keeps_upstream_sign_in_guidance_only(self):
+        reply = await self.check_help(0)
+        reply.assert_not_awaited()
+
+    async def test_regular_user_help_covers_cards_and_admin_sign_in(self):
+        reply = await self.check_help(1)
+        reply.assert_awaited_once()
+        text = reply.await_args.args[0]
+        for expected in ["/requests", "Details / Back", "Refresh", "Mute / Unmute", "two continuous minutes"]:
+            self.assertIn(expected, text)
+        self.assertIn("/begin &lt;admin password&gt;", text)
+        self.assertIn("administrators only", text)
+        self.assertEqual(reply.await_args.kwargs["parse_mode"], "HTML")
+
+    async def test_admin_help_explains_confirmation_and_storage_safeguards(self):
+        reply = await self.check_help(2)
+        text = reply.await_args.args[0]
+        for expected in ["Confirm within 60 seconds", "Cancel", "seeding", "low-space", "stale disk guard"]:
+            self.assertIn(expected, text)
+        self.assertNotIn("&lt;admin password&gt;", text)
 
 
 if __name__ == "__main__":

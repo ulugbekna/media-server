@@ -2,6 +2,7 @@
 """Compose Searcharr's existing handlers with media-server request controls."""
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -22,6 +23,58 @@ class ActionResult(TypedDict, total=False):
     notice: str
     text: str
     reply_markup: Dict[str, object]
+
+
+def request_help_text(is_admin: bool, start_command: str) -> str:
+    lines = [
+        "<b>Requests and download cards</b>",
+        "/requests - View shared movie and TV requests in your private bot chat.",
+        "",
+        "Each movie or series has one card which updates in place.",
+        "<b>Details / Back</b> - Show or hide release names and technical information.",
+        "<b>Refresh</b> - Check the latest download status.",
+        "<b>Mute / Unmute alerts</b> - Change alerts for this request in your chat only. "
+        "Muted cards still update.",
+        "",
+        "Routine progress edits the card without another message. "
+        "Stopped downloads, errors and library imports get short alerts. "
+        "Waiting-for-peers alerts require two continuous minutes.",
+        "Download complete means the file may still need importing. "
+        "Added to library does not confirm Plex has scanned it yet.",
+        "",
+        "<b>Pause and resume</b>",
+    ]
+    if is_admin:
+        lines += [
+            "As a Searcharr administrator, you can pause or resume eligible downloads "
+            "from a request card. Confirm within 60 seconds, or choose Cancel.",
+            "Only this request's incomplete downloads are affected; completed and "
+            "seeding torrents are left alone. Resume is blocked when low-space "
+            "protection or a stale disk guard makes it unsafe.",
+        ]
+    else:
+        command = html.escape(start_command)
+        lines += [
+            "Download controls are available to Searcharr administrators only.",
+            f"Sign in privately with <code>/{command} &lt;admin password&gt;</code>, "
+            "then tap Refresh to reveal those buttons. Use the existing admin password, "
+            "not the regular bot password.",
+        ]
+    return "\n".join(lines)
+
+
+async def help_with_requests(update, context, bot):
+    from bot.commands.help import help_command
+    from bot.utils.auth import authenticated
+    import settings
+
+    await help_command(update, context, bot)
+    role = authenticated(update.message.from_user.id)
+    if role:
+        await update.message.reply_text(
+            request_help_text(role == 2, settings.searcharr_start_command_aliases[0]),
+            parse_mode="HTML",
+        )
 
 
 def request_action(token: str, payload: Dict[str, object]) -> ActionResult:
@@ -149,6 +202,10 @@ def main():
     )
     application.add_handler(CommandHandler("requests", requests_command))
     application.add_handler(CallbackQueryHandler(ui_callback, pattern=r"^rq:"))
+    for command in settings.searcharr_help_command_aliases:
+        application.add_handler(CommandHandler(
+            command, lambda update, context: help_with_requests(update, context, bot),
+        ))
     register_commands(application, bot)
     application.add_handler(CallbackQueryHandler(main_callback_handler(bot)))
     application.add_error_handler(on_error)

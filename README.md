@@ -1614,6 +1614,7 @@ In Telegram, message your bot:
 /movie inception
 /series severance
 /requests
+/help
 ```
 
 Tap the "Add" button on the result; Sonarr/Radarr take over from there.
@@ -1675,6 +1676,8 @@ Use **/requests** or Telegram's command menu for a paginated overview in a
 private bot chat. The overview includes current queued downloads and requests
 observed since cards were enabled, not the entire existing media library.
 Requests remain shared with all authorized users, not only the requester.
+**/help** preserves Searcharr's search/user guidance and adds card controls,
+alert behavior, and role-specific administrator sign-in or download safeguards.
 Authenticate with the existing admin password to enable download controls;
 being an enrolled regular user does not grant administrator privileges.
 
