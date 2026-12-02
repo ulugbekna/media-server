@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import math
+import re
 import secrets
 import sqlite3
 import threading
@@ -493,6 +494,14 @@ class CardMessenger:
                     raise MissingMessage("The previous card is no longer editable.")
             if code == 403 or (code == 400 and "chat not found" in description):
                 raise UnavailableRecipient("This recipient is unavailable.")
+            reason = response.get("description")
+            if isinstance(reason, str) and reason.strip():
+                sensitive = [token, fields.get("chat_id", ""), fields.get("document", "")]
+                for value in sorted(filter(None, sensitive), key=len, reverse=True):
+                    reason = reason.replace(value, "[redacted]")
+                reason = re.sub(r"https?://\S+", "[url]", reason)
+                reason = " ".join(reason.split())[:300]
+                raise CardError(f"Telegram {method} failed (error {code}): {reason}")
             raise CardError(f"Telegram {method} failed (error {code}).")
         return response.get("result")
 

@@ -20,7 +20,7 @@ from telegram_status_sync.api import api_base, bot_url
 from telegram_status_sync.attachments import (
     MAX_EPISODE_BYTES, EpisodeCatalog, EpisodeService, TransferStore,
 )
-from telegram_status_sync.cards import CardError, CardUpdate, keyboard
+from telegram_status_sync.cards import CardError, CardMessenger, CardUpdate, keyboard
 from telegram_status_sync.sync import EventStore, recipient_digest
 
 
@@ -198,6 +198,40 @@ class EpisodeAttachmentTests(unittest.TestCase):
         self.assertEqual(len(document_calls), 1)
         self.service.notify_failures()
         self.assertIn("uncertain", self.calls[-1][1]["text"])
+
+    def test_telegram_rejection_reason_survives_failure_notification_without_secrets(self):
+        events = EventStore(self.root / "cards.sqlite")
+        transport = Mock()
+        token = "123456789:BOT_SECRET"
+        private_chat = "987654321"
+        private_document = "file:///data/private-episode.mkv"
+        transport.post_form.return_value = {
+            "ok": False, "error_code": 400,
+            "description": (
+                "Bad Request: upload temporarily rejected\n"
+                f"{token} {private_chat} {private_document} "
+                "https://example.test/secret?credential=PRIVATE"
+            ),
+        }
+        messenger = CardMessenger(transport, events.cards)
+
+        def rejected(method, fields, upload):
+            if method == "sendDocument":
+                return messenger.call(token, method, {
+                    "chat_id": private_chat, "document": private_document,
+                })
+            return self.send(method, fields, upload)
+
+        self.service.send = rejected
+        self.service.queue(recipient_digest("20"), 1, 11)
+        self.service.process_one()
+        self.service.notify_failures()
+        message = self.calls[-1][1]["text"]
+        self.assertIn("Bad Request: upload temporarily rejected", message)
+        for secret in [token, private_chat, private_document, "PRIVATE", "example.test"]:
+            self.assertNotIn(secret, message)
+        transport.post_form.assert_called_once()
+        self.assertFalse(self.service.process_one())
 
     def test_authorized_regular_users_can_browse_and_queue_without_changing_request_card(self):
         events = EventStore(self.root / "cards.sqlite")

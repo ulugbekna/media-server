@@ -1738,6 +1738,8 @@ ambiguous timeout is **not automatically replayed**, because Telegram may have
 already accepted it. The bot reports that uncertainty; check the chat before
 requesting the episode again. A deleted, replaced, oversized, or unimported file
 gets an explicit error instead of a partial video.
+When Telegram rejects an attachment, its error description is included in the
+failure notice with the token, recipient, document reference, and URLs redacted.
 
 Each media manager sends one internal webhook; `telegram-status-sync` refreshes and
 persists the authorized-user list, then durably queues one delivery per
